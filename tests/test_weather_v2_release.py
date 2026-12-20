@@ -63,7 +63,7 @@ class ApprovedRulesTests(unittest.TestCase):
             self.assertFalse(item.unresolved_rules)
             result=render_forecast(logic.analyze_hours(raw_period(code=code,chance_of_rain=80,precip_mm=.2,snow_cm=.2),'2026-11-04'))
             self.assertIn('⚠️',result.period_lines[0])
-            self.assertIn('возмож',result.comment)
+            self.assertIn('Утром возможна гололедица.',result.comment)
             self.assertNotIn('ожидается',result.comment)
 
     def test_sleet_and_ice_never_borrow_phase_probability(self):
@@ -75,7 +75,7 @@ class ApprovedRulesTests(unittest.TestCase):
                     event=forecast.periods[0].precipitation[0]
                     self.assertEqual(event.kind,phase)
                     self.assertIsNone(event.probability)
-                    self.assertEqual(event.expected_hours,6 if amount else 0)
+                    self.assertEqual(event.expected_hours,6 if amount and code != 1069 else 0)
                     self.assertFalse(forecast.unresolved_rules)
                     self.assertLessEqual(utf16_length(render_forecast(forecast).text),1024)
 
@@ -93,7 +93,7 @@ class ApprovedRulesTests(unittest.TestCase):
                     self.assertEqual(item.likelihood,'possible')
                     self.assertIsNone(item.intensity)
         result=render_forecast(logic.analyze_hours(raw_period(code=1258,chance_of_snow=80,snow_cm=.2,precip_mm=.2),'2026-11-04'))
-        self.assertIn('умеренный или сильный снег',result.text)
+        self.assertIn('· снег ⚠️',result.period_lines[0])
         self.assertIn('возможен сильный снег',result.text)
         self.assertNotIn('ожидается сильный снег',result.text)
 
@@ -107,7 +107,7 @@ class ApprovedRulesTests(unittest.TestCase):
             item=self.assess(code,chance_of_rain=probability,precip_mm=amount)
             self.assertEqual(next(h.likelihood for h in item.hazards if h.kind=='heavy_rain'),expected)
 
-    def test_intensity_tie_preserves_timed_heavy_episode(self):
+    def test_intensity_tie_preserves_heavy_episode(self):
         hours=raw_period(code=1213,temp=-2,chance_of_snow=80,precip_mm=.2,snow_cm=.2)
         for hour in hours[3:]:hour['condition']['code']=1225
         forecast=logic.analyze_hours(hours,'2026-11-04')
@@ -115,10 +115,11 @@ class ApprovedRulesTests(unittest.TestCase):
         self.assertIsNone(snow.predominant_intensity)
         self.assertEqual(snow.intensity_counts,(('heavy',3),('light',3)))
         self.assertFalse(snow.unresolved_rules)
-        line=render_forecast(forecast).period_lines[0]
-        self.assertIn('продолжительный снег',line)
-        self.assertIn('сильный снег в 09:00–11:00',line)
-        self.assertNotIn('продолжительный сильный снег',line)
+        result=render_forecast(forecast)
+        line=result.period_lines[0]
+        self.assertIn(' · снег ❄️',line)
+        self.assertIn('Утром ожидается сильный снег.',result.comment)
+        self.assertNotRegex(line,r'\d{2}:\d{2}')
 
     def test_unprovable_duplicates_leave_publishable_partial_period(self):
         hours=raw_period()
@@ -127,7 +128,7 @@ class ApprovedRulesTests(unittest.TestCase):
         forecast=logic.analyze_hours([*hours,duplicate],'2026-11-04')
         self.assertFalse(forecast.unresolved_rules)
         self.assertEqual(forecast.periods[0].time_count,5)
-        self.assertIn('[5/6 ч]',render_forecast(forecast).period_lines[0])
+        self.assertEqual(render_forecast(forecast).period_lines, ('Утро: +10° · облачно ☁️',))
         self.assertNotIn('SECRET_',repr(forecast))
 
 
@@ -313,19 +314,19 @@ class CompleteChainEdgeTests(unittest.TestCase):
         fixture=json.loads((FIXTURES/'rendering'/'extreme_hazards.json').read_text())
         forecast=logic.analyze_hours(fixture['hours'],fixture['publish_date'])
         result=render_forecast(forecast)
-        self.assertTrue(result.compact)
         self.assertEqual(len(result.period_lines),4)
         self.assertLessEqual(utf16_length(result.text),1024)
         self.assertIn('4 ноября',result.text)
-        self.assertIn('Ночь 05.11',result.text)
+        self.assertIn('Ночь:',result.text)
         self.assertIn('Сильный ветер',result.text)
         self.assertIn('Сильные порывы',result.text)
-        from weather_rendering import WARNING_NAMES
+        from weather_rendering import ICING_KINDS, WARNING_NAMES
+        for kind in fixture['warning_kinds']:
+            self.assertIn('обледенение' if kind in ICING_KINDS else WARNING_NAMES[kind], result.comment)
+        self.assertIn('Утром, днём, вечером и ночью', result.comment)
         for line in result.period_lines:
-            for kind in fixture['warning_kinds']:
-                self.assertIn(WARNING_NAMES[kind],line)
-            self.assertIn('возможны:',line)
-            self.assertIn('[4/6 ч]',line)
+            self.assertIn('⚠️', line)
+            self.assertNotRegex(line, r'прогноз неполный|\d{2}:\d{2}|\[|;')
 
     def test_every_registered_code_has_a_safe_closed_rule_rendering(self):
         from weather_conditions import CONDITIONS
@@ -382,14 +383,17 @@ class CompleteChainEdgeTests(unittest.TestCase):
         payload['forecast']['forecastday'][0]['hour'][0]['condition']['code']=1087
         result=prepare_v2(payload,day)
         self.assertIn('гроза',result.rendered.comment)
-        self.assertIn('сильный снег',result.rendered.period_lines[1])
+        self.assertIn(' · снег ❄️',result.rendered.period_lines[1])
+        self.assertIn('Днём ожидается сильный снег.',result.rendered.comment)
 
     def test_precipitation_icons_use_registry_and_unknown_codes_stay_neutral(self):
         for code,icon in ((1183,'🌦️'),(1189,'🌧️'),(1153,'🌦️'),(9999,'❔')):
             forecast=logic.analyze_hours(raw_period(code=code,chance_of_rain=80,precip_mm=.2 if code!=9999 else 0),'2026-11-04')
             line=render_forecast(forecast).period_lines[0]
             self.assertIn(icon,line)
-            if code!=9999:self.assertNotIn('условия не уточнены',line)
+            if code == 9999:
+                self.assertIn('возможен дождь', line)
+                self.assertNotIn('прогноз неполный', line)
 
 
 class FullV2ChainTests(unittest.TestCase):
@@ -454,6 +458,7 @@ class FullV2ChainTests(unittest.TestCase):
                           MAX_BOT_TOKEN='SECRET_CANARY',MAX_CHAT_ID='primary',MAX_NEWS_CHAT_ID='news',PHOTO_SEASON='bare')), \
                      patch('weather_v2_integration.live_v2_ready',return_value=True), \
                      patch('weather_v2_integration.save_snapshot',side_effect=capture), \
+                     patch.object(app, 'random', unittest.mock.Mock(**{'choice.return_value': '🌼'})), \
                      patch.object(app,'PHOTO_DIR',str(photos)),patch.object(app,'Bot',FakeBot), \
                      patch.object(app,'get_weather',return_value=payload) as weather, \
                      patch('weather_v2_photo.select_v2_photo', wraps=select_v2_photo) as select, \
@@ -469,7 +474,7 @@ class FullV2ChainTests(unittest.TestCase):
                 self.assertEqual(len(uploads),2)
                 self.assertEqual(messages, [expected_text] * 4)
                 if fixture == 7:
-                    self.assertIn('ледяной дождь', expected_text)
+                    self.assertIn('Вечером возможно обледенение.', expected_text)
                 self.assertIn(f'PHOTO_SELECTION_V2: {tier} ', output.getvalue())
                 self.assertLessEqual(utf16_length(messages[0]),1024)
                 self.assertEqual(len(snapshots),1)

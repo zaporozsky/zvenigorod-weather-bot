@@ -1547,7 +1547,7 @@ def main(argv=None):
             load_credentials()
             payload = get_weather(days=2)
         publication_date = args.publish_date or datetime.now(ZoneInfo('Europe/Moscow')).date()
-        prepared = prepare_v2(payload, publication_date)
+        prepared = prepare_v2(payload, publication_date, greeting_icon=random.choice(GREETING_ICONS))
         diagnostic_directory = args.diagnostics_dir or (runtime_diagnostics.name if runtime_diagnostics else None)
         if diagnostic_directory:
             save_snapshot(prepared, diagnostic_directory)

@@ -53,7 +53,7 @@ def _mapping(value):
     return value if isinstance(value, Mapping) else {}
 
 
-def prepare_v2(payload, publish_date):
+def prepare_v2(payload, publish_date, *, greeting_icon='🌼'):
     try:
         target = date.fromisoformat(publish_date) if type(publish_date) is str else publish_date
         if type(target) is not date:
@@ -105,7 +105,7 @@ def prepare_v2(payload, publish_date):
         sunset=_clock(_mapping(day.get('astro')).get('sunset')),
     )
     try:
-        rendered = render_forecast(forecast, ancillary)
+        rendered = render_forecast(forecast, ancillary, greeting_icon=greeting_icon)
         blockers = ()
     except RenderingBlocked as exc:
         rendered = None
