@@ -70,12 +70,24 @@ def photo_scenario(forecast: Forecast) -> PhotoDecision:
 def select_v2_photo(decision, photo_scenarios, *, photo_dir='photos',
                     manifest='photos/photo_seasons.csv', season=None):
     """Explicit runtime I/O only. Never infer landscape season from forecast."""
-    if decision.scenario is None or decision.scenario not in photo_scenarios:
-        return None
     selected_season = season if season is not None else os.getenv('PHOTO_SEASON', '')
     if type(selected_season) is not str or selected_season.strip().lower() not in SEASONS:
-        print('PHOTO_SELECTION_V2: INVALID_SEASON; text-only', flush=True)
+        print(f'PHOTO_SELECTION_V2: TEXT_ONLY reason={decision.reason} trigger=INVALID_SEASON', flush=True)
         return None
-    return select_weather_photo(decision.scenario, photo_scenarios,
-                                photo_dir=photo_dir, manifest=manifest,
-                                season=selected_season)
+
+    options = dict(photo_dir=photo_dir, manifest=manifest, season=selected_season)
+    trigger = 'NO_SCENARIO'
+    if decision.scenario in photo_scenarios:
+        exact = select_weather_photo(decision.scenario, photo_scenarios, **options)
+        if exact is not None:
+            print(f'PHOTO_SELECTION_V2: EXACT reason={decision.reason}', flush=True)
+            return exact
+        trigger = 'NO_EXACT_MATCH'
+
+    photo = select_weather_photo('default', {}, **options)
+    outcome = 'DEFAULT'
+    if photo is None:
+        photo = select_weather_photo('default', {}, any_category=True, **options)
+        outcome = 'SEASONAL' if photo is not None else 'TEXT_ONLY'
+    print(f'PHOTO_SELECTION_V2: {outcome} reason={decision.reason} trigger={trigger}', flush=True)
+    return photo

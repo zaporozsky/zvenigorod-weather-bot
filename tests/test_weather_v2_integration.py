@@ -132,13 +132,86 @@ class PhotoTests(unittest.TestCase):
                 write();photo.write_bytes(b'changed')
                 self.assertIsNone(select_v2_photo(decision,{'snowy':'snowy'},**args))
 
-    def test_invalid_season_is_redacted_and_none_scenario_does_not_read_catalogue(self):
+    def test_invalid_or_missing_season_is_redacted_and_does_not_read_catalogue(self):
         output=io.StringIO()
-        with patch('weather_v2_photo.select_weather_photo') as selector, contextlib.redirect_stdout(output):
-            self.assertIsNone(select_v2_photo(PhotoDecision(None,'UNKNOWN'),{},season='bare'))
+        with patch.dict(os.environ, {}, clear=True), \
+             patch('weather_v2_photo.select_weather_photo') as selector, contextlib.redirect_stdout(output):
+            self.assertIsNone(select_v2_photo(PhotoDecision(None,'UNKNOWN'),{}))
             self.assertIsNone(select_v2_photo(PhotoDecision('snowy','OK'),{'snowy':'snowy'},season='SECRET'))
             selector.assert_not_called()
+        self.assertIn('TEXT_ONLY reason=UNKNOWN trigger=INVALID_SEASON', output.getvalue())
+        self.assertIn('TEXT_ONLY reason=OK trigger=INVALID_SEASON', output.getvalue())
         self.assertNotIn('SECRET',output.getvalue())
+
+    def test_fallback_precedence_and_catalogue_filters(self):
+        digest = hashlib.sha256(b'photo').hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'photos'
+            rows = []
+
+            def entry(category, name, *, season='autumn', status='approved', content=b'photo'):
+                path = root / category / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if content is not None:
+                    path.write_bytes(content)
+                rows.append(dict(path=f'photos/{category}/{name}', weather_category=category,
+                                 filename=name, season=season, review_status=status, sha256=digest))
+                return path
+
+            exact = entry('snowy', 'exact.jpg')
+            default = entry('default', 'default.jpg')
+            seasonal = entry('cloudy_comfortable', 'seasonal.jpg')
+            entry('default', 'winter.jpg', season='winter_snow')
+            entry('default', 'pending.jpg', status='pending')
+            entry('default', 'missing.jpg', content=None)
+            entry('default', 'damaged.jpg', content=b'damaged')
+            entry('fog', 'pending.jpg', status='pending')
+            entry('fog', 'missing.jpg', content=None)
+            entry('fog', 'damaged.jpg', content=b'damaged')
+            entry('fog', 'wrong-format.txt')
+            entry('fog', 'wrong-season.jpg', season='winter_snow')
+            entry('..', 'outside.jpg')
+            manifest = root / 'photo_seasons.csv'
+            with manifest.open('w', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+                writer.writeheader()
+                writer.writerows(rows)
+
+            snow = PhotoDecision('snowy', 'EXPECTED_SNOW')
+            hazard = PhotoDecision(None, 'HAZARDOUS_WEATHER_TEXT_ONLY')
+
+            def check(decision, expected, log):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = select_v2_photo(decision, {'snowy': 'snowy'}, photo_dir=root,
+                                             manifest=manifest, season='autumn')
+                self.assertEqual(result, str(expected) if expected is not None else None)
+                self.assertIn(f'PHOTO_SELECTION_V2: {log}', output.getvalue())
+
+            check(snow, exact, 'EXACT reason=EXPECTED_SNOW')
+            exact.unlink()
+            check(snow, default, 'DEFAULT reason=EXPECTED_SNOW trigger=NO_EXACT_MATCH')
+            check(hazard, default, 'DEFAULT reason=HAZARDOUS_WEATHER_TEXT_ONLY trigger=NO_SCENARIO')
+            default.unlink()
+            check(snow, seasonal, 'SEASONAL reason=EXPECTED_SNOW trigger=NO_EXACT_MATCH')
+            check(hazard, seasonal, 'SEASONAL reason=HAZARDOUS_WEATHER_TEXT_ONLY trigger=NO_SCENARIO')
+            seasonal.unlink()
+            check(snow, None, 'TEXT_ONLY reason=EXPECTED_SNOW trigger=NO_EXACT_MATCH')
+
+    def test_winter_and_spring_use_existing_catalogue(self):
+        decision = PhotoDecision('rainy', 'EXPECTED_RAIN')
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), \
+             patch('weather_photo_selector.random.choice', side_effect=lambda candidates: candidates[0]) as choice:
+            winter_photo = select_v2_photo(decision, {'rainy': 'rainy'}, season='winter_snow')
+            self.assertIsNone(select_v2_photo(decision, {'rainy': 'rainy'}, season='spring'))
+        self.assertEqual(choice.call_count, 1)
+        candidates = choice.call_args.args[0]
+        self.assertEqual(len(candidates), 18)
+        self.assertTrue(all(path.parent == Path('photos/snowy') for path in candidates))
+        self.assertEqual(winter_photo, str(candidates[0]))
+        self.assertIn('PHOTO_SELECTION_V2: SEASONAL reason=EXPECTED_RAIN', output.getvalue())
+        self.assertIn('PHOTO_SELECTION_V2: TEXT_ONLY reason=EXPECTED_RAIN', output.getvalue())
 
 
 class ApplicationTests(unittest.TestCase):
@@ -169,10 +242,11 @@ class ApplicationTests(unittest.TestCase):
                  patch('weather_logic.OPEN_RULES', {} if closed else {'PENDING': 'question'}), \
                  patch.object(self.app,'load_credentials') as creds, \
                  patch.object(self.app,'get_weather') as weather, \
+                 patch('weather_v2_photo.select_v2_photo') as select, \
                  patch.object(self.app,'send_post') as send,contextlib.redirect_stdout(io.StringIO()):
                 self.assertFalse(live_v2_ready())
                 self.assertEqual(self.app.main(['--logic-version','v2']),2)
-                creds.assert_not_called();weather.assert_not_called();send.assert_not_called()
+                creds.assert_not_called();weather.assert_not_called();select.assert_not_called();send.assert_not_called()
 
     def test_production_flags_are_active_with_closed_rules(self):
         from weather_logic import OPEN_RULES

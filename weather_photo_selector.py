@@ -17,11 +17,13 @@ EXTENSIONS = frozenset({'.jpg', '.jpeg', '.png', '.webp'})
 def select_weather_photo(scenario: str, photo_scenarios: dict[str, str],
                          photo_dir: str | Path = 'photos',
                          manifest: str | Path = 'photos/photo_seasons.csv',
-                         season: str | None = None) -> str | None:
+                         season: str | None = None, *,
+                         any_category: bool = False) -> str | None:
     """Return a matching image path, or None if anything is unconfigured/missing.
 
     season is the current *landscape* state, not the meteorological season.
     Only explicitly approved, hash-matching catalog entries are eligible.
+    With any_category, the season still applies across all catalog categories.
     """
     current = (season if season is not None else os.getenv('PHOTO_SEASON', '')).strip().lower()
     if current not in SEASONS:
@@ -46,18 +48,19 @@ def select_weather_photo(scenario: str, photo_scenarios: dict[str, str],
                 print('PHOTO_SELECTION: invalid manifest columns; text-only', flush=True)
                 return None
             for row in reader:
-                if row['weather_category'] != category or row['season'] != current:
+                row_category = row['weather_category']
+                if row['season'] != current or (not any_category and row_category != category):
                     continue
                 if row['review_status'] != 'approved':
                     continue
                 rel = Path(row['path'])
                 # Manifest entries must be exactly photos/<category>/<filename>.
-                if (rel.is_absolute() or len(rel.parts) != 3
-                    or rel.parts[0] != root.name or rel.parts[1] != category
+                if (rel.is_absolute() or len(rel.parts) != 3 or '..' in rel.parts
+                    or rel.parts[0] != root.name or rel.parts[1] != row_category
                     or rel.parts[2] != row['filename']
                     or Path(row['filename']).suffix.lower() not in EXTENSIONS):
                     continue
-                file = root / category / row['filename']
+                file = root / rel.parts[1] / rel.parts[2]
                 if not file.is_file():
                     continue
                 sha = row['sha256'].lower()
@@ -73,9 +76,10 @@ def select_weather_photo(scenario: str, photo_scenarios: dict[str, str],
         print(f'PHOTO_SELECTION: catalog unreadable ({type(e).__name__}); text-only', flush=True)
         return None
 
+    scope = 'any_category' if any_category else category
     if not candidates:
-        print(f'PHOTO_SELECTION: no approved match for {category}/{current}; text-only', flush=True)
+        print(f'PHOTO_SELECTION: no approved match for {scope}/{current}', flush=True)
         return None
     selected = random.choice(candidates)
-    print(f'PHOTO_SELECTION: {category}/{current} candidates={len(candidates)} chosen={selected.name}', flush=True)
+    print(f'PHOTO_SELECTION: {scope}/{current} candidates={len(candidates)} chosen={selected.name}', flush=True)
     return str(selected)
