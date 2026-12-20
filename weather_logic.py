@@ -30,6 +30,9 @@ NUMERIC_FIELDS = (
 NONNEGATIVE_FIELDS = frozenset({"precip_mm", "snow_cm", "wind_kph", "gust_kph"})
 PERCENT_FIELDS = frozenset({"chance_of_rain", "chance_of_snow", "cloud"})
 HOUR = timedelta(hours=1)
+# WeatherAPI explicitly labels these conditions as possible. The generic
+# probability and quantity fields cannot confirm their specific code.
+POSSIBLE_PRECIPITATION_CODES = frozenset({1063, 1066, 1069, 1072})
 
 # PO accepted the seven documented proposals. Closed rules remain auditable;
 # diagnostic disagreements are data, not unanswered editorial decisions.
@@ -464,6 +467,11 @@ def assess_hour(hour: ForecastHour) -> Assessment:
         elif rain or snow:
             phase, likelihood, intensity = "snow" if snow else "rain", "possible", None
             reason("PRECIPITATION_PROBABILITY_ONLY")
+
+    if condition.code in POSSIBLE_PRECIPITATION_CODES and likelihood == "expected":
+        likelihood = "possible"
+        hazards = [replace(hazard, likelihood=likelihood) for hazard in hazards]
+        reason("POSSIBLE_PRECIPITATION_CODE")
 
     for kind in condition.potential_hazards:
         if kind in ("heavy_snow", "freezing_rain", "freezing_drizzle"):

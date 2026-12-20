@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import csv
+from datetime import date, timedelta
 import hashlib
 import importlib
 import io
@@ -33,12 +34,13 @@ def provider_payload(number=1):
 class PreparationTests(unittest.TestCase):
     def test_eighteen_full_offline_chains(self):
         targets = json.loads((FIXTURES/'rendering'/'expected.json').read_text())
-        for target in targets:
+        texts = json.loads((FIXTURES/'rendering'/'expected_v22.json').read_text())
+        for target, text in zip(targets, texts, strict=True):
             with self.subTest(scenario=target['scenario']):
                 payload, day = provider_payload(target['scenario'])
                 result = prepare_v2(payload, day)
                 self.assertEqual(result.blockers, ())
-                self.assertEqual(list(result.rendered.period_lines), target['lines'])
+                self.assertEqual(list(result.rendered.period_lines), text['lines'])
                 self.assertEqual(result.photo.scenario, target['photo'])
                 self.assertIn('🌅 Восход — 07:00', result.rendered.text)
                 self.assertIn('🌇 Закат — 17:00', result.rendered.text)
@@ -49,7 +51,22 @@ class PreparationTests(unittest.TestCase):
         result = prepare_v2(payload, day)
         self.assertIn('SECOND_DAY_MISSING', result.diagnostics)
         self.assertEqual(result.forecast.periods[3].time_count, 0)
-        self.assertIn('данных недостаточно', result.rendered.period_lines[3])
+        self.assertEqual(len(result.rendered.period_lines), 3)
+        self.assertNotIn('Ночь:', result.rendered.text)
+        self.assertNotIn('данных недостаточно', result.rendered.text)
+
+    def test_night_text_omits_date_and_uses_next_calendar_day(self):
+        for target in (date(2026, 11, 4), date(2026, 11, 30), date(2026, 12, 31)):
+            with self.subTest(target=target):
+                payload, _ = provider_payload(12)
+                for day, shift in zip(payload['forecast']['forecastday'], (0, 1), strict=True):
+                    day['date'] = (target + timedelta(days=shift)).isoformat()
+                    for hour in day['hour']:
+                        hour['time'] = day['date'] + hour['time'][10:]
+                result = prepare_v2(payload, target)
+                self.assertEqual(result.blockers, ())
+                self.assertEqual(result.forecast.periods[-1].start.date(), target + timedelta(days=1))
+                self.assertEqual(result.rendered.period_lines[-1], 'Ночь: -3° · небольшой снег ❄️')
 
     def test_day_validation_and_nested_timestamp_mismatch(self):
         payload, day = provider_payload()
@@ -263,15 +280,20 @@ class ApplicationTests(unittest.TestCase):
                  patch.dict(os.environ, {'WEATHER_LOGIC_VERSION': 'v2'}, clear=True), \
                  patch.object(self.app, 'load_credentials') as credentials, \
                  patch.object(self.app, 'get_weather', return_value=payload) as weather, \
+                 patch.object(self.app, 'random') as greeting_rng, \
                  patch.object(self.app, 'send_post', new_callable=AsyncMock, return_value=successful) as send, \
                  patch.object(self.app, 'run_v1', side_effect=AssertionError('No resend/fallback')), \
                  patch('weather_v2_photo.select_v2_photo', return_value=None), \
                  contextlib.redirect_stdout(io.StringIO()):
+                greeting_rng.choice.return_value = '💚'
                 self.assertTrue(live_v2_ready())
                 self.assertEqual(self.app.main(['--publish-date', day]), 0 if successful else 1)
                 credentials.assert_called_once()
                 weather.assert_called_once_with(days=2)
-                send.assert_awaited_once_with(prepare_v2(payload, day).rendered.text, selected_photo=None)
+                greeting_rng.choice.assert_called_once_with(self.app.GREETING_ICONS)
+                expected_text = prepare_v2(payload, day, greeting_icon='💚').rendered.text
+                self.assertTrue(expected_text.startswith('Доброе утро, Звенигород! 💚'))
+                send.assert_awaited_once_with(expected_text, selected_photo=None)
 
     def test_cli_local_preview_and_snapshot_without_credentials_or_network(self):
         payload,day=provider_payload(7)
@@ -284,7 +306,7 @@ class ApplicationTests(unittest.TestCase):
                 status=self.app.main(['--logic-version','v2','--v2-input',str(source),
                     '--publish-date',day,'--diagnostics-dir',str(Path(root)/'snapshots')])
             self.assertEqual(status,0)
-            self.assertIn('ледяной дождь',output.getvalue())
+            self.assertIn('Вечером возможно обледенение.',output.getvalue())
             self.assertEqual(len(list((Path(root)/'snapshots').glob('*.json'))),1)
             creds.assert_not_called();send.assert_not_called();weather.assert_not_called()
 
@@ -324,7 +346,7 @@ class ApplicationTests(unittest.TestCase):
                 credentials.assert_called_once()
                 weather.assert_called_once_with(days=2)
                 send.assert_awaited_once()
-                self.assertIn('ледяной дождь', send.call_args.args[0])
+                self.assertIn('Вечером возможно обледенение.', send.call_args.args[0])
 
     def test_cli_failure_never_logs_raw_exception(self):
         output = io.StringIO()

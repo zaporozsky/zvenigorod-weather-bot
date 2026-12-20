@@ -314,6 +314,34 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(item.likelihood,'expected')
         self.assertEqual(item.hazards,())
 
+    def test_explicit_possible_codes_are_not_promoted_by_generic_fields(self):
+        for code, phase in ((1063, 'rain'), (1066, 'snow'), (1069, 'sleet'), (1072, 'freezing_drizzle')):
+            with self.subTest(code=code):
+                record = raw_hour(code=code, chance_of_rain=95, chance_of_snow=95,
+                                  will_it_rain=1, will_it_snow=1, precip_mm=.8)
+                item = logic.assess_hour(logic.normalize_hours([record]).hours[0])
+                self.assertEqual((item.precipitation, item.likelihood), (phase, 'possible'))
+                self.assertIn('POSSIBLE_PRECIPITATION_CODE', [d.code for d in item.diagnostics])
+                if code == 1072:
+                    self.assertEqual([(h.kind, h.likelihood) for h in item.hazards],
+                                     [('freezing_drizzle', 'possible')])
+
+    def test_binary_flags_and_liquid_amount_do_not_infer_phase_or_intensity(self):
+        for code, fields, phase, likelihood, intensity in (
+            (1009, {}, None, 'none', None),
+            (1009, {'chance_of_rain': 55}, 'rain', 'possible', None),
+            (1009, {'precip_mm': 4}, 'unknown', 'possible', None),
+            (1213, {'precip_mm': 4, 'chance_of_snow': 85}, 'snow', 'expected', 'light'),
+            (1168, {'precip_mm': .2, 'chance_of_rain': 75}, 'freezing_drizzle', 'expected', None),
+        ):
+            with self.subTest(code=code, fields=fields):
+                record = raw_hour(code=code, temp=0, will_it_rain=1, will_it_snow=0, **fields)
+                item = logic.assess_hour(logic.normalize_hours([record]).hours[0])
+                self.assertEqual((item.precipitation, item.likelihood, item.intensity),
+                                 (phase, likelihood, intensity))
+                self.assertEqual([h.kind for h in item.hazards],
+                                 ['freezing_drizzle'] if code == 1168 else [])
+
     def test_freezing_rain_is_retained_and_rain_probability_is_only_proxy(self):
         for probability,amount,expected in ((0,0,'possible'),(30,.2,'possible'),
                                              (69.9,.2,'possible'),(70,.2,'expected'),

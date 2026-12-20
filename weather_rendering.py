@@ -5,23 +5,24 @@ from decimal import Decimal, ROUND_HALF_UP
 import math
 import re
 
-from weather_logic import Forecast, Period, Precipitation
+from weather_logic import Forecast, Period, Precipitation, resolve_is_day
 from weather_conditions import PRECIPITATION_LABELS as PHASE_NAMES
+from weather_conditions import condition_for
 
 LIMIT = 1024
 COMMENT_LIMIT = 180
 LABELS = {'morning': 'Утро', 'day': 'День', 'evening': 'Вечер', 'night': 'Ночь'}
-ADVERBS = {'morning': 'Утром', 'day': 'Днём', 'evening': 'Вечером', 'night': 'Ближайшей ночью'}
+ADVERBS = {'morning': 'Утром', 'day': 'Днём', 'evening': 'Вечером', 'night': 'Ночью'}
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
           'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря')
+ICING_KINDS = ('freezing_rain', 'freezing_drizzle')
 WARNING_NAMES = {
-    'freezing_rain': 'ледяной дождь', 'freezing_drizzle': 'замерзающая морось',
-    'heavy_snow': 'сильный снег', 'heavy_rain': 'сильный дождь',
     'thunder': 'гроза', 'blizzard': 'метель', 'blowing_snow': 'перенос снега ветром',
     'freezing_fog': 'замерзающий туман', 'ice_pellets': 'ледяная крупа',
     'dust_storm': 'пыльная буря', 'sandstorm': 'песчаная буря',
+    'heavy_snow': 'сильный снег', 'heavy_rain': 'сильный дождь',
 }
-FEMININE = {'freezing_drizzle', 'thunder', 'blizzard', 'ice_pellets', 'dust_storm', 'sandstorm'}
+FEMININE = {'thunder', 'blizzard', 'ice_pellets', 'dust_storm', 'sandstorm'}
 CATEGORY_NAMES = {
     'clear': 'ясно', 'partly_cloudy': 'переменная облачность', 'cloudy': 'облачно',
     'overcast': 'пасмурно', 'mist': 'дымка', 'fog': 'туман', 'haze': 'мгла',
@@ -74,7 +75,7 @@ def _temperature(period):
         return f'{_signed(value.rounded_minimum)}…{_signed(value.rounded_maximum)}°'
     if value.mode == 'representative':
         return f'{_signed(value.representative)}°'
-    return '—'
+    return ''
 
 
 def _resolved(forecast):
@@ -95,171 +96,103 @@ def _resolved(forecast):
         raise RenderingBlocked('UNRESOLVED_RULES', sorted(blockers))
 
 
-def _warning_phrase(kind, possible):
-    if kind not in WARNING_NAMES:
-        raise RenderingBlocked('UNKNOWN_HAZARD')
-    text = WARNING_NAMES[kind]
-    if possible:
-        return ('возможна ' if kind in FEMININE else 'возможен ') + text
-    return text
-
-
 def _warnings(period):
-    result = []
-    for kind in WARNING_NAMES:  # fixed editorial priority; preserve every kind
-        evidence = [item for item in period.hazards if item.kind == kind]
-        if evidence:
-            possible = not any(item.likelihood == 'expected' for item in evidence)
-            result.append((kind, _warning_phrase(kind, possible)))
-    if any(item.kind not in WARNING_NAMES for item in period.hazards):
+    kinds = {item.kind for item in period.hazards}
+    recognized = (*ICING_KINDS, *WARNING_NAMES)
+    if not kinds <= set(recognized):
         raise RenderingBlocked('UNKNOWN_HAZARD')
-    return result
+    return tuple(kind for kind in recognized if kind in kinds)
 
 
 def _possible(kind):
-    return 'возможны ' if kind == 'unknown' else 'возможна ' if kind in ('freezing_drizzle', 'ice_pellets') else 'возможен '
+    if kind == 'unknown':
+        return 'возможны '
+    return 'возможна ' if kind in FEMININE else 'возможен '
 
 
-def _precipitation_phrase(item: Precipitation):
+def _phase_name(kind):
+    return 'снег с дождём' if kind == 'sleet' else PHASE_NAMES[kind][0]
+
+
+def _precipitation_phrase(item: Precipitation, period: Period):
     if item.kind not in PHASE_NAMES:
         raise RenderingBlocked('UNSUPPORTED_PRECIPITATION_KIND')
-    generic, light, heavy, _ = PHASE_NAMES[item.kind]
-    if item.expected_hours == 0:
+    if item.kind in ICING_KINDS:
+        return 'осадки' if item.expected_hours else 'возможны осадки'
+    generic = _phase_name(item.kind)
+    if not item.expected_hours:
         return _possible(item.kind) + generic
-    noun = (heavy if item.predominant_intensity == 'heavy' else
-            light if item.predominant_intensity == 'light' else generic)
-    if item.predominant_intensity == 'moderate_or_heavy' and item.kind in ('rain', 'snow', 'sleet', 'ice_pellets'):
-        noun = ('умеренная или сильная ' if item.kind == 'ice_pellets' else 'умеренный или сильный ') + generic
-    prefix = {'brief': 'кратковременно ', 'intermittent': '', 'prolonged': 'продолжительный '}.get(item.duration, '')
-    if item.kind in ('freezing_drizzle', 'ice_pellets') and prefix == 'продолжительный ':
-        prefix = 'продолжительная '
-    phrase = prefix + noun
-    if item.duration == 'intermittent':
-        phrase += ' временами'
-    if item.possible_hours:
-        phrase += '; в другие часы ' + _possible(item.kind) + generic
-    return phrase
+    if item.kind == 'sleet':
+        return generic
 
-
-def _hazard_timing(period, kind):
-    times = sorted({item.time for item in period.hazards if item.kind == kind})
-    if not times:
-        return ''
-    # Preserve distinct episodes and actual hours; do not bridge a dry gap.
-    groups = []
-    for time in times:
-        if groups and (time - groups[-1][-1]).total_seconds() == 3600:
-            groups[-1].append(time)
-        else:
-            groups.append([time])
-    return ' в ' + ', '.join(group[0].strftime('%H:%M') if len(group) == 1 else
-                              group[0].strftime('%H:%M') + '–' + group[-1].strftime('%H:%M')
-                              for group in groups)
+    _, light, heavy, _ = PHASE_NAMES[item.kind]
+    expected = [episode for episode in item.episodes if episode.likelihood == 'expected']
+    intensities = {intensity for episode in expected for intensity, _ in episode.intensity_counts}
+    heavy_kind = {'snow': 'heavy_snow', 'rain': 'heavy_rain'}.get(item.kind)
+    strong_hours = sum(hazard.kind == heavy_kind and hazard.likelihood == 'expected'
+                       for hazard in period.hazards)
+    if heavy_kind and strong_hours == item.expected_hours and item.duration == 'prolonged':
+        return heavy
+    if (intensities == {'light'}
+            and sum(count for episode in expected for _, count in episode.intensity_counts) == item.expected_hours):
+        return light
+    return generic
 
 
 def _sky(period):
     if period.condition_count < 4:
-        return 'погодные условия не уточнены'
+        return ''
     if period.predominant in CATEGORY_NAMES:
         return CATEGORY_NAMES[period.predominant]
-    if period.predominant in PHASE_NAMES or period.predominant in WARNING_NAMES:
-        return ''
-    if period.predominant and any(item.condition.category == period.predominant
-                                  and item.condition.precipitation is not None for item in period.hours):
-        return ''
-    categories = [run.kind for run in period.category_runs if run.kind in CATEGORY_NAMES]
-    if len(categories) == 2:
-        return CATEGORY_NAMES[categories[0]] + ', затем ' + CATEGORY_NAMES[categories[1]]
-    unique = list(dict.fromkeys(categories))
-    if unique:
-        return ' / '.join(CATEGORY_NAMES[item] for item in unique)
-    return 'погодные условия не уточнены'
+    categories = [category for category, _ in period.category_counts if category in CATEGORY_NAMES]
+    cloud_categories = {'clear', 'partly_cloudy', 'cloudy', 'overcast'}
+    if len(categories) > 1 and set(categories) <= cloud_categories:
+        if set(categories) == {'cloudy', 'overcast'}:
+            return 'преимущественно облачно'
+        return 'переменная облачность'
+    if categories:
+        main = max((pair for pair in period.category_counts if pair[0] in CATEGORY_NAMES),
+                   key=lambda pair: pair[1])[0]
+        return CATEGORY_NAMES[main]
+    return ''
 
 
-def _compact_body(period, events, warnings):
-    if not warnings:
-        return '; '.join(_precipitation_phrase(item) for item in events) or _sky(period)
-    # Group shared clocks and probability qualifiers instead of repeating each
-    # hazard sentence. Keep every hazard name and its source hour(s).
-    parts = []
-    for likelihood, qualifier in (('expected', 'ожидаются: '), ('possible', 'возможны: ')):
-        by_time = {}
-        for hazard in period.hazards:
-            if hazard.likelihood == likelihood:
-                by_time.setdefault(hazard.time, set()).add(hazard.kind)
-        groups = []
-        for time, kinds in sorted(by_time.items()):
-            ordered = tuple(kind for kind in WARNING_NAMES if kind in kinds)
-            if groups and groups[-1][1] == ordered and (time - groups[-1][0][-1]).total_seconds() == 3600:
-                groups[-1][0].append(time)
-            else:
-                groups.append(([time], ordered))
-        phrases = []
-        for times, kinds in groups:
-            clock = times[0].strftime('%H:%M')
-            if len(times) > 1:
-                clock += '–' + times[-1].strftime('%H:%M')
-            names = ', '.join(WARNING_NAMES[kind] for kind in kinds)
-            # Only confirmed precipitation may be assigned a brief duration.
-            brief = likelihood == 'expected' and period.condition_count == 6 and len(times) <= 2 and any(
-                kind in ('heavy_snow', 'heavy_rain', 'freezing_rain', 'freezing_drizzle') for kind in kinds)
-            phrases.append(clock + ' ' + ('кратковременно ' if brief else '') + names)
-        if phrases:
-            parts.append(qualifier + '; '.join(phrases))
-    covered = {kind for kind, _ in warnings}
-    phase_hazard = {'rain':'heavy_rain','snow':'heavy_snow','freezing_rain':'freezing_rain',
-                    'freezing_drizzle':'freezing_drizzle','ice_pellets':'ice_pellets'}
-    for event in events:
-        if phase_hazard.get(event.kind) not in covered:
-            parts.append(_precipitation_phrase(event))
-        elif event.expected_hours and not any(h.likelihood == 'expected' and h.kind == phase_hazard.get(event.kind)
-                                              for h in period.hazards):
-            # Preserve confirmed ordinary precipitation separately from a merely
-            # possible stronger hazard. Use the generic phase, never a tie winner.
-            prefix = 'кратковременно ' if event.duration == 'brief' else 'временами ' if event.duration == 'intermittent' else ''
-            parts.append(prefix + PHASE_NAMES[event.kind][0])
-    return '; '.join(parts)
-
-
-def render_period(period: Period, *, compact=False):
+def render_period(period: Period) -> str | None:
     if period.unresolved_rules or any(item.unresolved_rules for item in period.hours):
         raise RenderingBlocked('UNRESOLVED_RULES', period.unresolved_rules)
-    label = LABELS[period.name]
-    if period.name == 'night':
-        label += ' ' + period.start.strftime('%d.%m')
     warnings = _warnings(period)
     if period.time_count < 4:
-        text = label + ': данных недостаточно'
-        if warnings:
-            text += '; ' + '; '.join(phrase + ' в доступные часы' for _, phrase in warnings) + ' ⚠️'
-        else:
-            text += ' ❔'
-        if period.time_count:
-            text += f' [{period.time_count}/6 ч]'
-        return text
+        return None
 
-    events = sorted(period.precipitation,
-                    key=lambda item: item.episodes[0].start if item.episodes else period.end)
+    label = LABELS[period.name]
+    events = sorted(period.precipitation, key=lambda item: item.episodes[0].start)
+    expected = [item for item in events if item.expected_hours]
+    expected = [item for item in expected if item.kind not in ICING_KINDS] or expected
+    possible = [item for item in events if not item.expected_hours and item.kind not in warnings]
     sky = _sky(period)
-    pieces = [] if compact and (events or warnings) else ([sky] if sky else [])
-    pieces.extend(_precipitation_phrase(item) for item in events)
-    joined = '; '.join(pieces)
-    for kind, phrase in warnings:
-        # A possible hazard must not lose its qualifier just because an
-        # ambiguous source phrase already contains the hazard's noun.
-        possible = phrase.startswith(('возможен ', 'возможна '))
-        if (phrase if possible else WARNING_NAMES[kind]) not in joined:
-            if kind in ('heavy_snow', 'heavy_rain'):
-                phrase += _hazard_timing(period, kind)
-            pieces.append(phrase)
-    body = _compact_body(period, events, warnings) if compact else '; '.join(pieces) or 'погодные условия не уточнены'
+    if not expected and not possible and not sky:
+        possible = [item for item in events if not item.expected_hours]
+    # Describe the known phase without repeating a generic possibility.
+    if any(item.kind != 'unknown' for item in possible):
+        possible = [item for item in possible if item.kind != 'unknown']
+    pieces = ([] if expected or not sky else [sky])
+    pieces.extend(_precipitation_phrase(item, period) for item in expected + possible)
+    if not pieces:
+        warning = next((kind for kind in warnings if kind in WARNING_NAMES), None)
+        if warning is None:
+            return None
+        pieces.append(_possible(warning) + WARNING_NAMES[warning])
+
     if warnings:
         icon = '⚠️'
-    elif events:
-        event = events[0]
+        if warnings == ('heavy_snow',) and any(
+                hazard.likelihood == 'expected' for hazard in period.hazards):
+            icon = '❄️'
+    elif expected or possible:
+        event = (expected or possible)[0]
         matching = [item.condition for item in period.hours
                     if item.condition.precipitation == event.kind
-                    and (event.predominant_intensity is None or item.intensity == event.predominant_intensity)]
+                    and (not event.expected_hours or item.likelihood == 'expected')]
         icons = {item.emoji(period.is_day) for item in matching}
         icon = next(iter(icons)) if len(icons) == 1 else PHASE_NAMES[event.kind][3]
         if period.condition_count == 0:
@@ -267,22 +200,18 @@ def render_period(period: Period, *, compact=False):
     elif period.predominant:
         candidates = [item.condition for item in period.hours if item.condition.category == period.predominant]
         icon = candidates[0].emoji(period.is_day) if candidates else None
+    elif sky == 'переменная облачность':
+        icon = condition_for(1003).emoji(resolve_is_day(item.hour for item in period.hours))
     else:
-        icon = '❔'
-    # Heavy snowfall is already explicit and does not require a generic warning
-    # glyph in addition to the contract's snowfall icon.
-    if warnings and all(kind == 'heavy_snow' for kind, _ in warnings):
-        icon = '❄️'
-    text = f'{label}: {_temperature(period)} · {body}' + (f' {icon}' if icon else '')
-    if period.temperature.mode == 'unavailable':
-        text += ' (температура не уточнена)'
-    elif period.temperature.count < period.time_count:
-        text += f' [температура: {period.temperature.count}/{period.time_count} ч]'
-    if period.time_count < 6:
-        text += f' [{period.time_count}/6 ч]'
-    elif period.condition_count < 6 and period.condition_count > 0:
-        text += (f' [{period.condition_count}/6 ч]' if compact else f' [условия: {period.condition_count}/6 ч]')
-    return text
+        icon = next((item.condition.emoji(period.is_day) for item in period.hours
+                     if CATEGORY_NAMES.get(item.condition.category) == sky), '❔')
+        if sky == 'преимущественно облачно':
+            icon = condition_for(1006).emoji(period.is_day)
+
+    temperature = _temperature(period)
+    separator = f'{temperature} · ' if temperature else ''
+    body = ', '.join(dict.fromkeys(pieces))
+    return f'{label}: {separator}{body}' + (f' {icon}' if icon else '')
 
 
 def clothing_advice(period):
@@ -323,11 +252,11 @@ def clothing_advice(period):
     return None
 
 
-def _with_advice(base, period, *, umbrella=False, separator=', '):
+def _with_advice(base, period, *, umbrella=False):
     advice = clothing_advice(period)
     if advice is None and umbrella:
         advice = 'зонт может пригодиться'
-    result = base + separator + advice if advice else base
+    result = base + ', ' + advice if advice else base
     return result if utf16_length(result) <= COMMENT_LIMIT else base
 
 
@@ -337,7 +266,7 @@ def _wind_comment(period):
     if rain:
         base += ' и дождь'
     if period.felt_colder_episodes:
-        return _with_advice(base + ', по ощущениям холоднее', period, separator='; ')
+        return _with_advice(base + ', по ощущениям холоднее', period)
     return _with_advice(base, period)
 
 
@@ -345,33 +274,73 @@ def _event_comment(period, event, likelihood):
     kind = event.kind
     prefix = ADVERBS[period.name]
     if kind == 'rain' and likelihood == 'expected' and event.duration == 'brief':
-        phrase = prefix + ' кратковременный дождь'
+        phrase = prefix + ' пройдёт дождь'
     else:
-        phrase = prefix + (' ожидается ' if likelihood == 'expected' else ' ' + _possible(kind)) + PHASE_NAMES[kind][0]
+        phrase = prefix + (' ожидается ' if likelihood == 'expected' else ' ' + _possible(kind)) + _phase_name(kind)
     return _with_advice(phrase, period, umbrella=kind == 'rain')
 
 
-def deterministic_comment(forecast: Forecast):
+def _join_with_and(parts):
+    if len(parts) < 2:
+        return ''.join(parts)
+    return ', '.join(parts[:-1]) + ' и ' + parts[-1]
+
+
+def _periods_phrase(names):
+    return _join_with_and([ADVERBS[name].lower() for name in names]).capitalize()
+
+
+def _hazard_comments(periods):
+    # Group warnings only when their periods and forecast confidence agree.
+    groups = {}
+    icing = []
+    for kind in ('icing', *WARNING_NAMES):
+        source_kinds = ICING_KINDS if kind == 'icing' else (kind,)
+        affected = {'expected': [], 'possible': []}
+        for period in periods:
+            likelihoods = {h.likelihood for h in period.hazards if h.kind in source_kinds}
+            if likelihoods:
+                # The ice-pellet hazard is a code-only candidate, but the
+                # precipitation assessment separately confirms its occurrence.
+                confirmed_ice = kind == 'ice_pellets' and any(
+                    event.kind == kind and event.expected_hours for event in period.precipitation)
+                likelihood = 'expected' if 'expected' in likelihoods or confirmed_ice else 'possible'
+                affected[likelihood].append(period.name)
+        for likelihood, names in affected.items():
+            if names:
+                if kind == 'icing':
+                    consequence = 'возможно обледенение' if likelihood == 'expected' else 'возможна гололедица'
+                    icing.append(f'{_periods_phrase(names)} {consequence}.')
+                else:
+                    groups.setdefault((tuple(names), likelihood), []).append(kind)
+
+    comments = icing
+    for (names, likelihood), kinds in groups.items():
+        if likelihood == 'expected':
+            verb = 'ожидается ' if len(kinds) == 1 else 'ожидаются '
+        else:
+            verb = _possible(kinds[0]) if len(kinds) == 1 else 'возможны '
+        comments.append(f'{_periods_phrase(names)} {verb}{_join_with_and([WARNING_NAMES[kind] for kind in kinds])}.')
+    return comments
+
+
+def _comment(forecast: Forecast):
     _resolved(forecast)
     periods = forecast.periods
-    hazard_priority = ('freezing_rain', 'freezing_drizzle', 'thunder', 'blizzard',
-                       'blowing_snow', 'freezing_fog', 'ice_pellets', 'dust_storm',
-                       'sandstorm', 'heavy_snow', 'heavy_rain')
-    for kind in hazard_priority:
-        for period in periods:
-            evidence = [item for item in period.hazards if item.kind == kind]
-            if not evidence:
-                continue
-            expected = any(item.likelihood == 'expected' for item in evidence)
-            noun = WARNING_NAMES[kind]
-            qualifier = 'ожидается ' if expected else 'возможна ' if kind in FEMININE else 'возможен '
-            if period.time_count < 6 or period.condition_count < 6:
-                return f'{ADVERBS[period.name]} в доступные часы {qualifier}{noun}'
-            times = sorted({item.time for item in evidence if item.likelihood == 'expected'})
-            brief = ('кратковременно ' if kind == 'heavy_snow' and expected and 1 <= len(times) <= 2
-                     and (len(times) == 1 or (times[1] - times[0]).total_seconds() == 3600) else '')
-            phrase = f'{ADVERBS[period.name]} {brief}' + qualifier + noun
-            return phrase + (', возможно обледенение' if expected and kind.startswith('freezing_') else '')
+    warnings = _hazard_comments(periods)
+    if warnings:
+        if any(h.kind in ICING_KINDS for h in forecast.hazards):
+            warnings.append('Будьте осторожны на дорогах и тротуарах.')
+        wind = [period.name for period in periods if period.wind.speed_level == 'high']
+        gusts = [period.name for period in periods if period.wind.gust_level == 'high']
+        if wind and wind == gusts:
+            warnings.append(f'{_periods_phrase(wind)} сильный ветер с порывами.')
+        else:
+            if wind:
+                warnings.append(f'{_periods_phrase(wind)} сильный ветер.')
+            if gusts:
+                warnings.append(f'{_periods_phrase(gusts)} сильные порывы.')
+        return ' '.join(warnings)
 
     # Contract §8: prolonged precipitation precedes unrelated wind; concurrent
     # rain and wind are combined (the exact scenario 14 wording).
@@ -389,15 +358,13 @@ def deterministic_comment(forecast: Forecast):
             return _with_advice('По ощущениям холоднее', period)
     for likelihood in ('expected', 'possible'):
         for period in periods:
+            if period.time_count < 4:
+                continue
             for kind in ('snow', 'rain', 'sleet', 'ice_pellets', 'unknown'):
                 event = next((item for item in period.precipitation if item.kind == kind
                               and (item.expected_hours if likelihood == 'expected' else item.possible_hours)), None)
                 if event is not None:
                     return _event_comment(period, event, likelihood)
-    if periods[3].time_count < 4:
-        return 'Для ближайшей ночи данных недостаточно'
-    if periods[1].time_count >= 4 and periods[1].condition_count == 0:
-        return 'Для дневного периода погодные условия не уточнены'
     for period in periods:
         if period.wind.speed_level == 'candidate':
             return _with_advice(ADVERBS[period.name] + ' заметный ветер', period)
@@ -415,8 +382,20 @@ def deterministic_comment(forecast: Forecast):
     for period in periods:
         advice = clothing_advice(period)
         if advice:
-            return _with_advice('Погодные условия указаны в прогнозе', period)
-    return 'День будет облачным' if all(period.predominant in ('cloudy', 'overcast') for period in periods[:3]) else 'Существенные погодные условия указаны в прогнозе'
+            return advice.capitalize()
+    if all(period.condition_coverage == 'complete' and period.predominant in ('cloudy', 'overcast')
+           for period in periods[:3]):
+        return 'День будет облачным'
+    if any(period.condition_coverage != 'complete' for period in periods):
+        return ''
+    return 'Без заметных погодных явлений'
+
+
+def deterministic_comment(forecast: Forecast):
+    comment = _comment(forecast)
+    if comment and not comment.endswith(('.', '!', '?', '…')):
+        return comment + '.'
+    return comment
 
 
 def _finite(value):
@@ -437,38 +416,37 @@ def _weather_details(forecast, *, compact=False):
     speeds = [item.wind_kph for item in hours if item.wind_kph is not None]
     gusts = [item.gust_kph for item in hours if item.gust_kph is not None]
     lines = []
-    if compact:
-        if speeds and max(speeds) >= 30:
-            lines.append('💨 Сильный ветер')
-        if gusts and max(gusts) >= 40:
-            lines.append('💨 Сильные порывы')
-        return lines
     if speeds:
         lines.append(f'💨 {"Сильный ветер" if max(speeds) >= 30 else "Ветер"} — до {rounded(max(speeds))} км/ч')
-    if gusts and max(gusts) >= 30:
+    if gusts:
         lines.append(f'💨 {"Сильные порывы" if max(gusts) >= 40 else "Порывы"} — до {rounded(max(gusts))} км/ч')
     felt = [item.feelslike.minimum for item in forecast.periods
             if item.felt_colder_episodes and item.feelslike.minimum is not None]
-    if felt:
+    if felt and not compact:
         lines.append(f'По ощущениям — до {_signed(rounded(min(felt)))}°')
     return lines
 
 
-def render_forecast(forecast: Forecast, ancillary: Ancillary | None = None) -> RenderedForecast:
+def render_forecast(forecast: Forecast, ancillary: Ancillary | None = None,
+                    *, greeting_icon='🌼') -> RenderedForecast:
     _resolved(forecast)
     ancillary = ancillary or Ancillary()
     date = forecast.publish_date
-    heading = f'Доброе утро, Звенигород! 🌼\n\nПогода на {date.day} {MONTHS[date.month-1]}'
-    lines = tuple(render_period(period) for period in forecast.periods)
+    heading = f'Доброе утро, Звенигород! {greeting_icon}\n\nПогода на {date.day} {MONTHS[date.month-1]}'
+    lines = tuple(line for period in forecast.periods if (line := render_period(period)) is not None)
     comment = deterministic_comment(forecast)
-    if utf16_length(comment) > COMMENT_LIMIT:
+    mandatory = tuple((period.name, kind) for period in forecast.periods for kind in _warnings(period))
+    if not mandatory and utf16_length(comment) > COMMENT_LIMIT:
         raise RenderingBlocked('COMMENT_TOO_LONG')
-    mandatory = tuple((period.name, kind) for period in forecast.periods for kind, _ in _warnings(period))
-    details = _weather_details(forecast)
-    if _finite(ancillary.humidity) and 0 <= ancillary.humidity <= 100:
-        details.append(f'💧 Влажность — {rounded(ancillary.humidity)}%')
-    if _finite(ancillary.pressure_mb):
-        details.append(f'🧭 Давление — {rounded(ancillary.pressure_mb * .750062)} мм рт. ст.')
+
+    def weather_details(*, compact=False):
+        details = _weather_details(forecast, compact=compact)
+        if _finite(ancillary.humidity) and 0 <= ancillary.humidity <= 100:
+            details.append(f'💧 Влажность — {rounded(ancillary.humidity)}%')
+        if not compact and _finite(ancillary.pressure_mb):
+            details.append(f'🧭 Давление — {rounded(ancillary.pressure_mb * .750062)} мм рт. ст.')
+        return details
+
     astronomy = []
     if _clock(ancillary.sunrise):
         astronomy.append('🌅 Восход — ' + ancillary.sunrise)
@@ -479,23 +457,12 @@ def render_forecast(forecast: Forecast, ancillary: Ancillary | None = None) -> R
         blocks = [heading, '\n'.join(selected_lines), '\n'.join(selected_details), selected_comment, '\n'.join(footer)]
         return '\n\n'.join(block for block in blocks if block)
 
-    text = compose(lines, details, comment, astronomy)
-    compact = False
-    if utf16_length(text) > LIMIT:
-        compact = True
-        lines = tuple(render_period(period, compact=True) for period in forecast.periods)
-        details = _weather_details(forecast, compact=True)
-        text = compose(lines, details, comment)
-    if utf16_length(text) > LIMIT:
-        comment = ''  # Warnings remain in the four period lines and wind block.
-        text = compose(lines, details, comment)
-    if utf16_length(text) > LIMIT:
-        heading = f'Погода на {date.day} {MONTHS[date.month-1]}'
-        text = compose(lines, details, comment)
+    if any(warning not in comment for warning in _hazard_comments(forecast.periods)):
+        raise RenderingBlocked('WARNING_LOST')
+    text = compose(lines, weather_details(), comment, astronomy)
+    compact = utf16_length(text) > LIMIT
+    if compact:
+        text = compose(lines, weather_details(compact=True), comment, astronomy)
     if utf16_length(text) > LIMIT:
         raise RenderingBlocked('MESSAGE_TOO_LONG')
-    for period_name, kind in mandatory:
-        line = lines[list(LABELS).index(period_name)]
-        if WARNING_NAMES[kind] not in line:
-            raise RenderingBlocked('WARNING_LOST')
     return RenderedForecast(lines, comment, text, mandatory, compact)
