@@ -19,7 +19,7 @@ from test_weather_v2_integration import provider_payload
 import weather_logic as logic
 from weather_rendering import clothing_advice, render_forecast, utf16_length
 from weather_v2_integration import prepare_v2, purge_snapshots, save_snapshot
-from weather_v2_photo import photo_scenario
+from weather_v2_photo import photo_scenario, select_v2_photo
 from weather_v2_preflight import diagnose_weatherapi
 
 
@@ -345,6 +345,14 @@ class CompleteChainEdgeTests(unittest.TestCase):
         from weather_v2_integration import PreparationBlocked
         with self.assertRaisesRegex(PreparationBlocked,'TARGET_DAY_HOURS_UNUSABLE'):
             prepare_v2(payload,day)
+        app = importlib.import_module('app_zngrd_weather')
+        with patch.object(app, 'load_credentials'), \
+             patch.object(app, 'get_weather', return_value=payload), \
+             patch('weather_v2_photo.select_v2_photo') as select, \
+             patch.object(app, 'send_post') as send, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(app.main(['--logic-version', 'v2', '--publish-date', day]), 2)
+        select.assert_not_called()
+        send.assert_not_called()
 
     def test_failed_atomic_snapshot_write_leaves_no_partial_files(self):
         payload,day=provider_payload()
@@ -392,18 +400,23 @@ class FullV2ChainTests(unittest.TestCase):
         import csv
         from weather_photo_selector import select_weather_photo as real_selector
         app=importlib.import_module('app_zngrd_weather')
-        for second_telegram_fails in (False,True):
-            with self.subTest(second_telegram_fails=second_telegram_fails),tempfile.TemporaryDirectory() as root:
-                photos=Path(root)/'photos';category=photos/'cloudy_comfortable';category.mkdir(parents=True)
+        for fixture, photo_category, tier, second_telegram_fails in (
+            (1, 'cloudy_comfortable', 'EXACT', False),
+            (7, 'default', 'DEFAULT', False),
+            (7, 'fog', 'SEASONAL', True),
+        ):
+            with self.subTest(tier=tier),tempfile.TemporaryDirectory() as root:
+                photos=Path(root)/'photos';category=photos/photo_category;category.mkdir(parents=True)
                 image=category/'approved.jpg';image.write_bytes(b'photo')
                 manifest=photos/'photo_seasons.csv'
                 with manifest.open('w',newline='') as stream:
                     fields=['path','weather_category','filename','season','review_status','sha256']
                     writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader()
-                    writer.writerow(dict(path='photos/cloudy_comfortable/approved.jpg',weather_category='cloudy_comfortable',
+                    writer.writerow(dict(path=f'photos/{photo_category}/approved.jpg',weather_category=photo_category,
                                          filename='approved.jpg',season='bare',review_status='approved',
                                          sha256=hashlib.sha256(b'photo').hexdigest()))
-                payload,day=provider_payload()
+                payload,day=provider_payload(fixture)
+                expected_text = prepare_v2(payload, day).rendered.text
                 attempts=[];messages=[];uploads=[];snapshots=[]
                 def photo_select(scenario,mapping,**kwargs):
                     return real_selector(scenario,mapping,**dict(kwargs,manifest=manifest))
@@ -443,6 +456,7 @@ class FullV2ChainTests(unittest.TestCase):
                      patch('weather_v2_integration.save_snapshot',side_effect=capture), \
                      patch.object(app,'PHOTO_DIR',str(photos)),patch.object(app,'Bot',FakeBot), \
                      patch.object(app,'get_weather',return_value=payload) as weather, \
+                     patch('weather_v2_photo.select_v2_photo', wraps=select_v2_photo) as select, \
                      patch('weather_v2_photo.select_weather_photo',side_effect=photo_select), \
                      patch('urllib.request.urlopen',side_effect=urlopen), \
                      patch.object(app,'run_v1',side_effect=AssertionError('No V1 resend')), \
@@ -450,9 +464,13 @@ class FullV2ChainTests(unittest.TestCase):
                     status=app.main(['--logic-version','v2','--publish-date',day])
                 self.assertEqual(status,1 if second_telegram_fails else 0)
                 weather.assert_called_once_with(days=2)
+                select.assert_called_once()
                 self.assertEqual(attempts,['telegram_primary','telegram_news','max_primary','max_news'])
                 self.assertEqual(len(uploads),2)
-                self.assertEqual(len(set(messages)),1)
+                self.assertEqual(messages, [expected_text] * 4)
+                if fixture == 7:
+                    self.assertIn('ледяной дождь', expected_text)
+                self.assertIn(f'PHOTO_SELECTION_V2: {tier} ', output.getvalue())
                 self.assertLessEqual(utf16_length(messages[0]),1024)
                 self.assertEqual(len(snapshots),1)
                 self.assertFalse(snapshots[0].exists())
